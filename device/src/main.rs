@@ -1,0 +1,56 @@
+#[cfg(not(target_os = "linux"))]
+compile_error!("This program only supports Linux");
+
+use crate::{
+    config::Config,
+    device::Device,
+    listeners::event::Event,
+    server::Server,
+    state::StateManager,
+    wrappers::{Signal, running_as_root},
+};
+
+mod config;
+mod device;
+mod file_var;
+mod listeners;
+mod modules;
+mod server;
+mod stack_string;
+mod state;
+mod timer;
+mod wrappers;
+
+fn main() {
+    if !running_as_root() {
+        eprintln!("This process requires root privilege!");
+        std::process::exit(1);
+    }
+
+    let state_manager = StateManager::init();
+    let config = Config::init();
+    let mut device = Device::init(&config, &state_manager.get_state_on_file());
+    let mut server = Server::init();
+    let signal = Signal::init();
+
+    device.listeners.event.add(server.get_fd(), Event::Connection);
+    device.listeners.event.add(signal.get_fd(), Event::Signal);
+
+    let mut running = true;
+
+    while running {
+        match device.listeners.event.event() {
+            Event::Connection => server.on_connection(&mut device),
+            Event::Message(endpoint) => server.on_message(&mut device, endpoint),
+            Event::FileChange => device.on_file_change(&server),
+            Event::BatteryPoll => device.poll_battery(&server),
+            Event::Netlink => device.on_netlink_event(),
+            Event::KeyboardBacklightPoll => device.poll_keyboard_backlight(&server),
+            Event::Signal => {
+                running = signal.process();
+            }
+        };
+    }
+
+    state_manager.sync(&device.get_state());
+}
