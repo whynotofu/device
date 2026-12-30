@@ -1,0 +1,9 @@
+[package]
+name = "device"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+
+[dependencies]
+device-common = { workspace = true }
+scall = { version = "0.2.5" }
