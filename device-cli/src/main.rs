@@ -27,10 +27,7 @@ struct Args {
 }
 
 fn main() -> Result<()> {
-    let args = Args::parse();
-    let mut ipc = Ipc::new()?;
-
-    if let Some(response) = ipc.request(args.request)? {
+    if let Some(response) = Ipc::new()?.request(Args::parse().request)? {
         println!("{}", response);
     }
 

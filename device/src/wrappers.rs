@@ -14,10 +14,9 @@ macro_rules! syscall {
             Err(error) => {
                 if ![$($allow),*].contains(&(error as u8)) {
                     panic!(
-                        "Error: wrappers.{} ({}, error: {})",
+                        "Error: wrappers.{} ({}, errno = {error})",
                         $marker,
                         stringify!($call),
-                        error,
                     );
                 } else { $e_val }
             }
@@ -31,10 +30,9 @@ macro_rules! syscall_noreturn {
             if ![$($allow),*].contains(&(error as u8)) {
                 exit(error as u8);
                 panic!(
-                    "Error: wrappers.{} ({}, error: {})",
+                    "Error: wrappers.{} ({}, errno = {error})",
                     $marker,
                     stringify!($call),
-                    error,
                 );
             }
         }

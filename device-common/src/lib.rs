@@ -144,7 +144,7 @@ impl Set {
     }
 }
 
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, PartialEq)]
 pub enum Response {
     Item(Item),
     Done,
