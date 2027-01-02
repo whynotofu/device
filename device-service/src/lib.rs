@@ -4,11 +4,11 @@ pub use device_common::{
 };
 use device_common::{Item, Packet, Request, Response, SOCKET_PATH, Set};
 use log::warn;
-use std::{sync::Arc, time::Duration};
+use std::time::Duration;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{UnixStream, unix::OwnedWriteHalf},
-    sync::{Mutex, mpsc},
+    net::UnixStream,
+    sync::mpsc::{self, Receiver, Sender},
 };
 use tokio_stream::wrappers::ReceiverStream;
 
@@ -21,30 +21,26 @@ pub struct DeviceService {
     keyboard_backlight: Option<KeyboardBacklight>,
     platform_profile: Option<PlatformProfile>,
     platform_profile_choices: Option<PlatformProfileChoices>,
-    writer: Option<Arc<Mutex<OwnedWriteHalf>>>,
+    set_queue: Option<Sender<Set>>,
 }
 
 #[derive(Debug, Clone)]
 pub enum Message {
+    Connected(Sender<Set>),
     Set(Item),
-    SetWriter(Arc<Mutex<OwnedWriteHalf>>),
-    Void,
+    Disconnected,
 }
 
 impl DeviceService {
     pub fn get_battery_info(&self) -> Option<(Percentage, BatteryStatus)> {
-        if let (Some(charge), Some(status)) = (self.battery_charge, self.battery_status) {
-            Some((charge, status))
-        } else {
-            None
-        }
+        self.battery_charge.zip(self.battery_status)
     }
 
     pub fn get_battery_protection(&self) -> Option<BatteryProtection> {
         self.battery_protection
     }
 
-    pub fn set_battery_protection(&mut self, protection: BatteryProtection) {
+    pub fn set_battery_protection(&self, protection: BatteryProtection) {
         self.set_request(Set::BatteryProtection { protection });
     }
 
@@ -52,7 +48,7 @@ impl DeviceService {
         self.display_brightness
     }
 
-    pub fn set_display_brightness(&mut self, brightness: Percentage) {
+    pub fn set_display_brightness(&self, brightness: Percentage) {
         self.set_request(Set::DisplayBrightness { brightness });
     }
 
@@ -60,89 +56,63 @@ impl DeviceService {
         self.keyboard_backlight
     }
 
-    pub fn set_keyboard_backlight(&mut self, backlight: KeyboardBacklight) {
-        self.set_request(Set::KeyboardBacklight { backlight })
+    pub fn set_keyboard_backlight(&self, backlight: KeyboardBacklight) {
+        self.set_request(Set::KeyboardBacklight { backlight });
     }
 
     pub fn get_platform_profile(&self) -> Option<PlatformProfile> {
         self.platform_profile
     }
 
-    pub fn set_platform_profile(&mut self, profile: PlatformProfile) {
+    pub fn set_platform_profile(&self, profile: PlatformProfile) {
         self.set_request(Set::PlatformProfile { profile });
     }
 
     pub fn get_platform_profile_package(&self) -> Option<(PlatformProfileChoices, PlatformProfile)> {
-        if let (Some(choices), Some(profile)) = (self.platform_profile_choices, self.platform_profile) {
-            Some((choices, profile))
-        } else {
-            None
-        }
+        self.platform_profile_choices.zip(self.platform_profile)
     }
 
     fn set_request(&self, set: Set) {
-        if let Some(writer) = self.writer.clone() {
-            tokio::spawn(async move {
-                if let Err(e) = writer.lock().await.write_all(&set.to_packet()).await {
-                    warn!("set_request: {}", e);
-                }
-            });
+        if let Some(set_queue) = &self.set_queue {
+            if let Err(e) = set_queue.try_send(set) {
+                warn!("set_request: {}", e);
+            }
+        } else {
+            warn!("set_request: not connected");
         }
     }
 
     pub fn update(&mut self, message: Message) {
         match message {
+            Message::Connected(set_queue) => self.set_queue = Some(set_queue),
             Message::Set(item) => match item {
                 Item::BatteryCharge(charge) => self.battery_charge = Some(charge),
                 Item::BatteryStatus(status) => self.battery_status = Some(status),
-                Item::BatteryProtection(protection) => {
-                    self.battery_protection = Some(protection);
-                }
-                Item::DisplayBrightness(brightness) => {
-                    self.display_brightness = Some(brightness);
-                }
-                Item::KeyboardBacklight(backlight) => {
-                    self.keyboard_backlight = Some(backlight);
-                }
-                Item::PlatformProfile(profile) => {
-                    self.platform_profile = Some(profile);
-                }
-                Item::PlatformProfileChoices(choices) => {
-                    self.platform_profile_choices = Some(choices);
-                }
+                Item::BatteryProtection(protection) => self.battery_protection = Some(protection),
+                Item::DisplayBrightness(brightness) => self.display_brightness = Some(brightness),
+                Item::KeyboardBacklight(backlight) => self.keyboard_backlight = Some(backlight),
+                Item::PlatformProfile(profile) => self.platform_profile = Some(profile),
+                Item::PlatformProfileChoices(choices) => self.platform_profile_choices = Some(choices),
             },
-            Message::SetWriter(writer) => self.writer = Some(writer),
-            Message::Void => {
-                self.battery_charge = None;
-                self.battery_status = None;
-                self.battery_protection = None;
-                self.display_brightness = None;
-                self.keyboard_backlight = None;
-                self.platform_profile = None;
-                self.platform_profile_choices = None;
-                self.writer = None;
-            }
+            Message::Disconnected => *self = Self::default(),
         }
     }
 
-    pub fn run() -> ReceiverStream<Message> {
-        let (sender, receiver) = mpsc::channel::<Message>(100);
+    const INTERVALS: [u16; 12] = [1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1200];
 
-        let mut sender = sender.clone();
+    pub fn run() -> ReceiverStream<Message> {
+        let (queue, queue_reader) = mpsc::channel::<Message>(100);
 
         tokio::spawn(async move {
-            let intervals = [2u16, 5, 10, 15, 30, 60, 600];
             let mut attempt = 1;
 
             loop {
-                if let Err(e) = Self::feed(&mut sender, &mut attempt).await {
-                    warn!("{}", e);
+                if let Err(e) = Self::connect(&queue, &mut attempt).await {
+                    warn!("{e}");
                 }
 
-                sender.send(Message::Void).await.expect("Failed to void local copies");
-
-                if attempt <= intervals.len() {
-                    tokio::time::sleep(Duration::from_secs(intervals[attempt - 1] as u64)).await;
+                if attempt <= Self::INTERVALS.len() {
+                    tokio::time::sleep(Duration::from_secs(Self::INTERVALS[attempt - 1] as u64)).await;
                     attempt += 1;
                 } else {
                     break;
@@ -150,33 +120,65 @@ impl DeviceService {
             }
         });
 
-        ReceiverStream::new(receiver)
+        ReceiverStream::new(queue_reader)
     }
 
-    async fn feed(sender: &mut mpsc::Sender<Message>, attempt: &mut usize) -> Result<()> {
-        let Ok(stream) = UnixStream::connect(SOCKET_PATH).await else {
-            return Ok(());
+    async fn connect(queue: &Sender<Message>, attempt: &mut usize) -> Result<()> {
+        let mut stream = match UnixStream::connect(SOCKET_PATH).await {
+            Ok(stream) => stream,
+            Err(e) => {
+                return if e.kind() == std::io::ErrorKind::NotFound {
+                    Ok(())
+                } else {
+                    Err(e.into())
+                };
+            }
         };
 
-        let (mut reader, mut writer) = stream.into_split();
-
-        writer.write_all(&Request::MonitorMode.to_packet()).await.context("Socket closed")?;
+        stream.write_all(&Request::MonitorMode.to_packet()).await.context("Socket closed")?;
 
         let mut packet = Packet::default();
 
-        reader.read_exact(&mut packet).await.context("Socket closed")?;
+        stream.read_exact(&mut packet).await.context("Socket closed")?;
 
         match Response::try_from(packet)? {
-            Response::Done => {
-                sender.send(Message::SetWriter(Arc::new(Mutex::new(writer)))).await?;
-                *attempt = 1;
+            Response::Done => *attempt = 1,
+            response => return Err(anyhow!(response.to_string())),
+        }
 
-                loop {
-                    reader.read_exact(&mut packet).await.context("Socket closed")?;
-                    sender.send(Message::Set(Item::try_from(packet)?)).await?;
+        let (set_queue, mut set_queue_reader) = mpsc::channel::<Set>(100);
+
+        queue.send(Message::Connected(set_queue)).await?;
+
+        if let Err(e) = Self::io_loop(&mut stream, queue, &mut set_queue_reader).await {
+            warn!("{e}");
+        }
+
+        queue.send(Message::Disconnected).await?;
+
+        Ok(())
+    }
+
+    async fn io_loop(stream: &mut UnixStream, queue: &Sender<Message>, set_queue_reader: &mut Receiver<Set>) -> Result<()> {
+        let mut packet = Packet::default();
+
+        loop {
+            tokio::select! {
+                result = stream.read_exact(&mut packet) => {
+                    result.context("Socket closed")?;
+
+                    queue.send(Message::Set(Item::try_from(packet)?)).await?;
+                }
+                result = set_queue_reader.recv() => {
+                    if let Some(set) = result {
+                        stream.write_all(&set.to_packet()).await?;
+                    } else {
+                        break;
+                    }
                 }
             }
-            response => Err(anyhow!(response.to_string())),
         }
+
+        Ok(())
     }
 }
